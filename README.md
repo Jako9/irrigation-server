@@ -206,11 +206,14 @@ on each malformed upload, so toggling recovery takes effect immediately.
 
 ### Receiver diagnostics
 
-The dashboard's irrigation log includes timestamped `[server]` entries for
+The dashboard's Server logs panel includes timestamped receiver diagnostics for
 authentication, HTTP and JSON errors, interrupted transfers, configuration and
 firmware downloads, and failures during storage or OTA response preparation.
-Diagnostics omit credentials and payload contents. If the receiver cannot write
-to the irrigation log, the diagnostic goes to the service journal instead.
+Diagnostics omit credentials and payload contents. They are stored in
+`server-log.txt` in the data directory, with a separate size limit using
+`IRRIGATION_MAX_LOG_BYTES`. On startup the receiver moves existing `[server]`
+diagnostics out of the controller's `log.txt`. If the receiver cannot write to
+the server log, the diagnostic goes to the service journal instead.
 
 ## Connection to the dashboard
 

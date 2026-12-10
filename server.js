@@ -14,6 +14,7 @@ const DATA_DIR = process.env.IRRIGATION_DATA_DIR || path.join(__dirname, "data")
 const MANAGEMENT_DIR = process.env.IRRIGATION_MANAGEMENT_DIR || path.join(DATA_DIR, "management");
 const DB_PATH = path.join(DATA_DIR, "irrigation.sqlite3");
 const LOG_PATH = path.join(DATA_DIR, "log.txt");
+const SERVER_LOG_PATH = path.join(DATA_DIR, "server-log.txt");
 const COMMANDS_PATH = path.join(MANAGEMENT_DIR, "commands.json");
 const CONFIG_PATH = path.join(MANAGEMENT_DIR, "config.json");
 const FIRMWARE_PATH = path.join(MANAGEMENT_DIR, "firmware.bin");
@@ -321,14 +322,14 @@ function isWakeLog(entry) {
   return /^Wake cause\b/i.test(entry.message.trim());
 }
 
-function appendStructuredLogs(entries, { server = false } = {}) {
+function appendStructuredLogs(entries) {
   if (entries.length === 0) return;
   let selected = entries;
   let existingBytes = 0;
   try { existingBytes = fs.statSync(LOG_PATH).size; }
   catch (error) { if (error.code !== "ENOENT") throw error; }
 
-  if (existingBytes === 0 && !server) {
+  if (existingBytes === 0) {
     const firstWake = entries.findIndex(isWakeLog);
     if (firstWake === -1) return;
     selected = entries.slice(firstWake);
@@ -357,18 +358,57 @@ function appendStructuredLogs(entries, { server = false } = {}) {
       break;
     }
   }
-  const temporaryPath = `${LOG_PATH}.trim`;
-  // Keep the newest lines if errors alone have filled the log since the last wake.
-  if (start === -1) start = suffixBytes.findIndex(bytes => bytes <= MAX_LOG_BYTES);
-  const retained = start === lines.length ? "" : `${lines.slice(start).join("\n")}\n`;
-  fs.writeFileSync(temporaryPath, retained, { encoding: "utf8", mode: 0o640 });
-  fs.renameSync(temporaryPath, LOG_PATH);
+  const retained = start === -1 ? "" : `${lines.slice(start).join("\n")}\n`;
+  replaceLog(LOG_PATH, retained);
+}
+
+function readLog(filePath) {
+  try { return fs.readFileSync(filePath, "utf8"); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  }
+}
+
+function replaceLog(filePath, contents) {
+  const temporaryPath = `${filePath}.trim`;
+  fs.writeFileSync(temporaryPath, contents, { mode: 0o640 });
+  fs.renameSync(temporaryPath, filePath);
+}
+
+function migrateServerLogs() {
+  const controller = [];
+  const diagnostics = [];
+  for (const line of readLog(LOG_PATH).match(/[^\n]*\n|[^\n]+$/g) || []) {
+    let entry;
+    try { entry = JSON.parse(line); }
+    catch (_) { /* Preserve unrecognized lines in the controller log. */ }
+    if (entry?.clock_ms === 0 && typeof entry.message === "string" && entry.message.startsWith("[server] ")) {
+      diagnostics.push(line.endsWith("\n") ? line : `${line}\n`);
+    } else {
+      controller.push(line);
+    }
+  }
+  if (diagnostics.length === 0) return;
+
+  const migrated = diagnostics.join("");
+  const existing = readLog(SERVER_LOG_PATH);
+  // Publish the destination first so an interrupted migration can retry safely.
+  if (!existing.startsWith(migrated)) replaceLog(SERVER_LOG_PATH, migrated + existing);
+  replaceLog(LOG_PATH, controller.join(""));
 }
 
 function logServerDiagnostic(operation, message) {
   const detail = `[server] ${operation}: ${message}`;
   try {
-    appendStructuredLogs([{ clock_ms: 0, timestamp_ms: Date.now(), message: detail }], { server: true });
+    const entry = JSON.stringify({ clock_ms: 0, timestamp_ms: Date.now(), message: detail });
+    fs.appendFileSync(SERVER_LOG_PATH, `${entry}\n`, { mode: 0o640 });
+    if (fs.statSync(SERVER_LOG_PATH).size > MAX_LOG_BYTES) {
+      const contents = fs.readFileSync(SERVER_LOG_PATH);
+      const cutoff = contents.length - MAX_LOG_BYTES;
+      const start = contents[cutoff - 1] === 10 ? cutoff : contents.indexOf(10, cutoff) + 1;
+      replaceLog(SERVER_LOG_PATH, contents.subarray(start));
+    }
   } catch (error) {
     console.error(`${detail} (could not write dashboard log${diagnosticCode(error)})`);
   }
@@ -737,6 +777,7 @@ async function handleRequest(request, response) {
 }
 
 async function main() {
+  migrateServerLogs();
   await initializeDatabase();
   await enforceRetention();
   const activeResponses = new WeakMap();
