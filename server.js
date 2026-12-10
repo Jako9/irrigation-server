@@ -19,6 +19,7 @@ const CONFIG_PATH = path.join(MANAGEMENT_DIR, "config.json");
 const FIRMWARE_PATH = path.join(MANAGEMENT_DIR, "firmware.bin");
 const MANAGEMENT_STATE_PATH = path.join(MANAGEMENT_DIR, "management-state.json");
 const MANAGEMENT_LOCK_PATH = path.join(MANAGEMENT_DIR, ".management.lock");
+const TELEMETRY_REPAIR_PATH = path.join(MANAGEMENT_DIR, "telemetry-repair-ip");
 const MAX_LOG_BYTES = Number(process.env.IRRIGATION_MAX_LOG_BYTES || 1024 * 1024);
 const ALLOWED_SUBNET = process.env.IRRIGATION_ALLOWED_SUBNET || "127.0.0.1/32";
 const SHARED_SECRET = String(process.env.IRRIGATION_SHARED_SECRET || "");
@@ -205,6 +206,37 @@ function validateTelemetry(value) {
     seen.add(zone.zone);
   }
   return null;
+}
+
+async function repairTruncatedZoneTelemetry(rawJson, sourceIp) {
+  if (!rawJson.endsWith("}")) return null;
+  try {
+    const enabledFor = await fs.promises.readFile(TELEMETRY_REPAIR_PATH, "utf8");
+    if (enabledFor.trim() !== sourceIp) return null;
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("Could not read the telemetry repair setting");
+    return null;
+  }
+
+  const repairedJson = rawJson + '],"serial_log":"","logs":[]}';
+  let telemetry;
+  try { telemetry = JSON.parse(repairedJson); }
+  catch (_) { return null; }
+  if (validateTelemetry(telemetry) || Object.keys(telemetry).length !== 7 ||
+      telemetry.zones.length !== 5) return null;
+
+  const numericFields = ["raw_a", "raw_b", "wetness_a", "wetness_b", "wetness", "threshold"];
+  const booleanFields = ["enabled", "requested", "cooldown_blocked", "watered", "watering", "has_been_watered"];
+  const completeZones = telemetry.zones.every((zone, index) =>
+    zone.zone === index + 1 &&
+    Object.keys(zone).length === 16 &&
+    numericFields.every(field => zone[field] === null || finiteNumber(zone[field])) &&
+    booleanFields.every(field => typeof zone[field] === "boolean") &&
+    Number.isSafeInteger(zone.last_watered_s) && zone.last_watered_s >= 0 &&
+    Number.isSafeInteger(zone.close_deadline_s) && zone.close_deadline_s >= 0 &&
+    typeof zone.status === "string"
+  );
+  return completeZones ? { telemetry, repairedJson } : null;
 }
 
 function booleanOrNull(value) {
@@ -607,8 +639,14 @@ async function handleRequest(request, response) {
   }
 
   let telemetry;
+  let repaired = false;
   try { telemetry = JSON.parse(rawJson); }
-  catch (_) { return sendJson(response, 400, { error: "Invalid JSON" }); }
+  catch (_) {
+    const recovery = await repairTruncatedZoneTelemetry(rawJson, sourceIp);
+    if (!recovery) return sendJson(response, 400, { error: "Invalid JSON" });
+    ({ telemetry, repairedJson: rawJson } = recovery);
+    repaired = true;
+  }
   const validationError = validateTelemetry(telemetry);
   if (validationError) return sendJson(response, 400, { error: validationError });
 
@@ -632,6 +670,7 @@ async function handleRequest(request, response) {
         return management;
       });
     });
+    if (repaired) console.info("Accepted telemetry with all five zones and missing log fields");
     sendJson(response, 200, manifest);
   } catch (error) {
     console.error(`Telemetry transaction failed: ${error.message}`);

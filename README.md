@@ -191,6 +191,19 @@ Inspect a database without modifying it:
 python3 tests/verify_database.py ./data/irrigation.sqlite3
 ```
 
+### Temporary recovery for missing telemetry logs
+
+To recover uploads from an older controller that stops serializing after the
+fifth zone, create a file named `telemetry-repair-ip` in the management directory
+containing only that controller's IPv4 address. The receiver still requires the
+bearer token and checks for five complete zone records before restoring the
+missing closing delimiters and empty log fields. The normal OTA response is
+returned for an accepted upload.
+
+After confirming the updated firmware has uploaded valid telemetry, rename the
+file to `telemetry-repair-ip.disabled` or remove it. The receiver checks the file
+on each malformed upload, so toggling recovery takes effect immediately.
+
 ## Connection to the dashboard
 
 Both services use the same persistent data and management directories. The
