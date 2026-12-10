@@ -204,6 +204,14 @@ After confirming the updated firmware has uploaded valid telemetry, rename the
 file to `telemetry-repair-ip.disabled` or remove it. The receiver checks the file
 on each malformed upload, so toggling recovery takes effect immediately.
 
+### Receiver diagnostics
+
+The dashboard's irrigation log includes timestamped `[server]` entries for
+authentication, HTTP and JSON errors, interrupted transfers, configuration and
+firmware downloads, and failures during storage or OTA response preparation.
+Diagnostics omit credentials and payload contents. If the receiver cannot write
+to the irrigation log, the diagnostic goes to the service journal instead.
+
 ## Connection to the dashboard
 
 Both services use the same persistent data and management directories. The

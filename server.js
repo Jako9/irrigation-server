@@ -321,14 +321,14 @@ function isWakeLog(entry) {
   return /^Wake cause\b/i.test(entry.message.trim());
 }
 
-function appendStructuredLogs(entries) {
+function appendStructuredLogs(entries, { server = false } = {}) {
   if (entries.length === 0) return;
   let selected = entries;
   let existingBytes = 0;
   try { existingBytes = fs.statSync(LOG_PATH).size; }
   catch (error) { if (error.code !== "ENOENT") throw error; }
 
-  if (existingBytes === 0) {
+  if (existingBytes === 0 && !server) {
     const firstWake = entries.findIndex(isWakeLog);
     if (firstWake === -1) return;
     selected = entries.slice(firstWake);
@@ -358,9 +358,44 @@ function appendStructuredLogs(entries) {
     }
   }
   const temporaryPath = `${LOG_PATH}.trim`;
-  const retained = start === -1 ? "" : `${lines.slice(start).join("\n")}\n`;
+  // Keep the newest lines if errors alone have filled the log since the last wake.
+  if (start === -1) start = suffixBytes.findIndex(bytes => bytes <= MAX_LOG_BYTES);
+  const retained = start === lines.length ? "" : `${lines.slice(start).join("\n")}\n`;
   fs.writeFileSync(temporaryPath, retained, { encoding: "utf8", mode: 0o640 });
   fs.renameSync(temporaryPath, LOG_PATH);
+}
+
+function logServerDiagnostic(operation, message) {
+  const detail = `[server] ${operation}: ${message}`;
+  try {
+    appendStructuredLogs([{ clock_ms: 0, timestamp_ms: Date.now(), message: detail }], { server: true });
+  } catch (error) {
+    console.error(`${detail} (could not write dashboard log${diagnosticCode(error)})`);
+  }
+}
+
+function diagnosticCode(error) {
+  return typeof error.code === "string" && /^[A-Z0-9_]{1,48}$/.test(error.code)
+    ? ` (${error.code})` : "";
+}
+
+function diagnosticFile(error) {
+  const files = [CONFIG_PATH, FIRMWARE_PATH, COMMANDS_PATH, DB_PATH, LOG_PATH];
+  return files.includes(error.path) ? ` (${path.basename(error.path)})` : "";
+}
+
+function requestOperation(request) {
+  switch (request.url) {
+    case "/": return "Telemetry upload";
+    case "/config.json": return "Configuration download";
+    case "/firmware.bin": return "Firmware download";
+    default: return "Unknown irrigation endpoint";
+  }
+}
+
+function sendRequestError(request, response, status, message, headers = {}, detail = message) {
+  logServerDiagnostic(requestOperation(request), `HTTP ${status} ${detail}`);
+  if (!response.headersSent && !response.destroyed) sendJson(response, status, { error: message }, headers);
 }
 
 async function deleteOldestBatch() {
@@ -550,20 +585,24 @@ async function recordManagementDelivery(kind, data) {
   });
 }
 
-async function serveManagementFile(response, filePath, contentType, validateSize = false, deliveryKind = null) {
+async function serveManagementFile(request, response, filePath, contentType, validateSize = false, deliveryKind = null) {
   try {
     const data = await fs.promises.readFile(filePath);
     if (data.length === 0 || (validateSize && data.length > MAX_FIRMWARE_BYTES)) {
       throw new Error("Published file has an invalid size");
     }
     if (deliveryKind) response.once("finish", () => {
-      recordManagementDelivery(deliveryKind, data).catch(error =>
-        console.error(`Management delivery state failed: ${error.message}`));
+      recordManagementDelivery(deliveryKind, data).catch(error => {
+        console.error(`Management delivery state failed: ${error.message}`);
+        logServerDiagnostic(requestOperation(request), `Could not record completed transfer${diagnosticCode(error)}`);
+      });
     });
     sendBuffer(response, 200, data, contentType);
   } catch (error) {
     console.error(`Management download failed for ${path.basename(filePath)}: ${error.message}`);
-    sendJson(response, 503, { error: "Management file unavailable" });
+    const detail = error.code ? `Could not read published file${diagnosticCode(error)}`
+      : "Published file is empty or exceeds the size limit";
+    sendRequestError(request, response, 503, "Management file unavailable", {}, detail);
   }
 }
 
@@ -604,89 +643,142 @@ function receiveBody(request) {
 async function handleRequest(request, response) {
   const sourceIp = request.socket.remoteAddress;
   if (!sourceIp || net.isIP(sourceIp) !== 4 || !allowedClients.check(sourceIp, "ipv4")) {
-    return sendJson(response, 403, { error: "Forbidden" });
+    return sendRequestError(request, response, 403, "Forbidden", {}, "Source address is outside the configured subnet");
   }
   if (!authorized(request.headers.authorization)) {
-    return sendJson(response, 401, { error: "Unauthorized" }, { "WWW-Authenticate": "Bearer" });
+    return sendRequestError(request, response, 401, "Unauthorized", { "WWW-Authenticate": "Bearer" },
+      "Bearer authentication failed");
   }
   if (request.url === "/config.json") {
     if (request.method !== "GET") {
-      return sendJson(response, 405, { error: "Method not allowed" }, { Allow: "GET" });
+      return sendRequestError(request, response, 405, "Method not allowed", { Allow: "GET" });
     }
-    return serveManagementFile(response, CONFIG_PATH, "application/json", false, "config");
+    return serveManagementFile(request, response, CONFIG_PATH, "application/json", false, "config");
   }
   if (request.url === "/firmware.bin") {
     if (request.method !== "GET") {
-      return sendJson(response, 405, { error: "Method not allowed" }, { Allow: "GET" });
+      return sendRequestError(request, response, 405, "Method not allowed", { Allow: "GET" });
     }
-    return serveManagementFile(response, FIRMWARE_PATH, "application/octet-stream", true, "firmware");
+    return serveManagementFile(request, response, FIRMWARE_PATH, "application/octet-stream", true, "firmware");
   }
-  if (request.url !== "/") return sendJson(response, 404, { error: "Not found" });
+  if (request.url !== "/") return sendRequestError(request, response, 404, "Not found");
   if (request.method !== "POST") {
-    return sendJson(response, 405, { error: "Method not allowed" }, { Allow: "POST" });
+    return sendRequestError(request, response, 405, "Method not allowed", { Allow: "POST" });
   }
   const contentType = String(request.headers["content-type"] || "").split(";", 1)[0].trim().toLowerCase();
   if (contentType !== "application/json") {
-    return sendJson(response, 400, { error: "Content-Type must be application/json" });
+    return sendRequestError(request, response, 400, "Content-Type must be application/json");
   }
 
   let rawJson;
   try {
     rawJson = await receiveBody(request);
   } catch (error) {
-    if (!response.headersSent) sendJson(response, error.statusCode || 400, { error: error.message });
+    if (error.statusCode === 413) return sendRequestError(request, response, 413, "Request body is too large");
+    sendRequestError(request, response, 400, "Could not read complete request body", {},
+      `Could not read complete request body${diagnosticCode(error)}`);
     return;
   }
 
   let telemetry;
   let repaired = false;
   try { telemetry = JSON.parse(rawJson); }
-  catch (_) {
+  catch (error) {
     const recovery = await repairTruncatedZoneTelemetry(rawJson, sourceIp);
-    if (!recovery) return sendJson(response, 400, { error: "Invalid JSON" });
+    if (!recovery) {
+      const position = /\bat position (\d+)\b/.exec(error.message);
+      const location = error.message === "Unexpected end of JSON input" ? " at end of body"
+        : position ? ` at character ${position[1]}` : "";
+      return sendRequestError(request, response, 400, "Invalid JSON", {},
+        `Invalid JSON${location} (${Buffer.byteLength(rawJson, "utf8")} bytes)`);
+    }
     ({ telemetry, repairedJson: rawJson } = recovery);
     repaired = true;
   }
   const validationError = validateTelemetry(telemetry);
-  if (validationError) return sendJson(response, 400, { error: validationError });
+  if (validationError) return sendRequestError(request, response, 400, validationError);
 
+  let stage = "load the configuration, firmware or command manifest";
   try {
     const manifest = await enqueueWrite(async () => {
       await loadManagementManifest();
+      stage = "apply pending database retention";
       if (retentionBlocked) {
         await enforceRetention();
         retentionBlocked = false;
       }
+      stage = "save sensor readings to SQLite";
       const id = await insertTelemetry(telemetry, rawJson, sourceIp);
+      stage = "append controller logs";
       appendStructuredLogs(telemetry.logs);
       try { await enforceRetention(); }
       catch (error) {
         retentionBlocked = true;
         console.error(`Retention failed after post ${id}: ${error.message}`);
+        logServerDiagnostic("Telemetry upload", `Database retention failed after saving post ${id}${diagnosticCode(error)}`);
       }
+      stage = "prepare the OTA response or clear delivered commands";
       return withManagementLock(async () => {
         const management = await loadManagementManifest();
         await atomicallyClearCommands();
         return management;
       });
     });
-    if (repaired) console.info("Accepted telemetry with all five zones and missing log fields");
+    if (repaired) {
+      console.info("Accepted telemetry with all five zones and missing log fields");
+      logServerDiagnostic("Telemetry upload", "HTTP 200 accepted all five zones after repairing missing log fields");
+    }
     sendJson(response, 200, manifest);
   } catch (error) {
     console.error(`Telemetry transaction failed: ${error.message}`);
-    sendJson(response, 503, { error: "Storage or management unavailable" });
+    sendRequestError(request, response, 503, "Storage or management unavailable", {},
+      `Could not ${stage}${diagnosticFile(error)}${diagnosticCode(error)}`);
   }
 }
 
 async function main() {
   await initializeDatabase();
   await enforceRetention();
+  const activeResponses = new WeakMap();
   const server = http.createServer((request, response) => {
+    let responses = activeResponses.get(request.socket);
+    if (!responses) {
+      responses = new Set();
+      activeResponses.set(request.socket, responses);
+    }
+    responses.add(response);
+    response.once("finish", () => responses.delete(response));
+    response.once("close", () => {
+      responses.delete(response);
+      if (!response.writableFinished) {
+        logServerDiagnostic(requestOperation(request), "Connection closed before the HTTP response completed");
+      }
+    });
     handleRequest(request, response).catch(error => {
       console.error(`Unhandled request error: ${error.message}`);
-      if (!response.headersSent) sendJson(response, 500, { error: "Internal server error" });
-      else response.destroy();
+      sendRequestError(request, response, 500, "Internal server error", {},
+        `Unexpected request failure${diagnosticCode(error)}`);
+      if (response.headersSent && !response.writableEnded) response.destroy();
     });
+  });
+  server.on("clientError", (error, socket) => {
+    const responses = activeResponses.get(socket);
+    const status = {
+      HPE_HEADER_OVERFLOW: 431,
+      HPE_CHUNK_EXTENSIONS_OVERFLOW: 413,
+      ERR_HTTP_REQUEST_TIMEOUT: 408
+    }[error.code] || 400;
+    logServerDiagnostic("HTTP connection", `HTTP ${status} ${http.STATUS_CODES[status]}${diagnosticCode(error)}`);
+    // Avoid writing a second HTTP response if one is already in progress.
+    if (socket.writable && ![...(responses || [])].some(response => response.headersSent)) {
+      socket.write(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\n\r\n`);
+    }
+    socket.destroy();
+  });
+  server.once("error", error => {
+    logServerDiagnostic("HTTP listener", `Receiver could not listen on its configured address${diagnosticCode(error)}`);
+    console.error(`HTTP listener failed: ${error.message}`);
+    db.close(() => process.exit(1));
   });
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
@@ -701,6 +793,7 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 main().catch(error => {
+  logServerDiagnostic("Receiver startup", `Could not initialize storage or retention${diagnosticCode(error)}`);
   console.error(`Startup failed: ${error.message}`);
   db.close(() => process.exit(1));
 });
